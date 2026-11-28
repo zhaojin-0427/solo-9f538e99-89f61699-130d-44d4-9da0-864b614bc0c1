@@ -92,9 +92,17 @@
 
     <!-- ============ 右侧：A5 预览 ============ -->
     <section class="preview-pane" aria-label="A5 分页预览">
-      <div id="pages" class="pages"></div>
-      <div id="preview-empty" class="preview-empty" hidden>
-        <p>在左侧粘贴讲义，或点“载入示例讲义”。</p>
+      <div id="page-nav" class="page-nav" hidden>
+        <button id="prev-page" type="button" class="btn btn-small" title="上一页">‹ 上一页</button>
+        <span id="page-indicator" class="page-indicator" role="status" aria-live="polite">第 1 / 1 页</span>
+        <button id="next-page" type="button" class="btn btn-small" title="下一页">下一页 ›</button>
+        <span class="page-nav-hint">只挂载可见页；打印输出全部页</span>
+      </div>
+      <div id="preview-scroll" class="preview-scroll">
+        <div id="pages" class="pages"></div>
+        <div id="preview-empty" class="preview-empty" hidden>
+          <p>在左侧粘贴讲义，或点“载入示例讲义”。</p>
+        </div>
       </div>
     </section>
   </main>

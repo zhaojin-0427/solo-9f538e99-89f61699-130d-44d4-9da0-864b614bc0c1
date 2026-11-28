@@ -152,11 +152,43 @@ body {
 .preview-pane {
   min-width: 0;
   min-height: 0;
-  overflow: auto;
-  padding: 26px 20px 60px;
+  display: flex;
+  flex-direction: column;
   background: #e8e4da;
   background-image: radial-gradient(rgba(120, 110, 80, 0.18) 1px, transparent 1px);
   background-size: 18px 18px;
+}
+
+/* 预览窗格上半的固定工具条；滚动只发生在 .preview-scroll 内，
+   工具条不会盖住纸面。 */
+.page-nav {
+  flex: 0 0 auto;
+  z-index: 5;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 8px 12px;
+  border-bottom: 1px solid rgba(120, 110, 80, 0.22);
+  background: rgba(255, 253, 248, 0.96);
+}
+.page-indicator {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--accent-dark);
+  min-width: 96px;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+.page-nav-hint { font-size: 11.5px; color: var(--ink-soft); }
+.page-nav .btn-small { color: var(--ink); }
+
+.preview-scroll {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: auto;
+  padding: 26px 20px 60px;
 }
 
 .pages {
@@ -164,6 +196,74 @@ body {
   flex-direction: column;
   align-items: center;
   gap: 22px;
+}
+
+/* 每页一个与 A5 等尺寸的页槽：即使远页未挂载，整稿滚动范围与
+   页界也不变。挂载时只替换槽内内容，不改槽的尺寸。 */
+.page-slot {
+  position: relative;
+  flex: 0 0 auto;
+  width: var(--a5-w);
+  height: var(--a5-h);
+}
+
+.page-slot > .page {
+  position: absolute;
+  inset: 0;
+}
+
+.page-placeholder {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  background: repeating-linear-gradient(
+    -45deg,
+    #fbfaf6,
+    #fbfaf6 10px,
+    #f5f2ea 10px,
+    #f5f2ea 20px
+  );
+  border: 1px dashed #cfc7b4;
+  color: #8b8574;
+  font-size: 12px;
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.6);
+  user-select: none;
+}
+.page-placeholder-num { font-weight: 700; font-size: 14px; color: #6f6a5c; }
+.page-placeholder-hint { font-size: 11.5px; }
+.page-placeholder.is-invalid-placeholder {
+  background: repeating-linear-gradient(
+    -45deg,
+    #fff3f1,
+    #fff3f1 10px,
+    #fdecea 10px,
+    #fdecea 20px
+  );
+  border: 1px dashed var(--danger);
+}
+.page-placeholder-warn {
+  color: var(--danger);
+  font-weight: 700;
+  font-size: 12.5px;
+  padding: 2px 8px;
+  border-radius: 4px;
+  background: rgba(192, 57, 43, 0.1);
+}
+
+/* 问题定位高亮：远页被点击定位、页挂载后才加上此标记 */
+.body-line.line-located {
+  outline: 2px solid var(--danger);
+  outline-offset: 3px;
+  border-radius: 3px;
+  background: rgba(192, 57, 43, 0.1);
+  transition: background 0.4s ease;
+}
+@media print {
+  .body-line.line-located { outline: none; background: transparent; }
 }
 
 .preview-empty { text-align: center; color: var(--ink-soft); padding-top: 80px; font-size: 16px; }
@@ -489,6 +589,7 @@ body {
   .control-scroll { height: auto; max-height: none; overflow: visible; }
   /* A5 纸宽固定（约 559px），窄屏在预览区内横向滚动查看，不撑破布局 */
   .preview-pane { min-height: 70vh; }
+  .preview-scroll { overflow: auto; }
 }
 
 /* ============================================================
@@ -511,6 +612,7 @@ body {
   .app-header,
   .control-pane,
   #measure-stage,
+  .page-nav,
   .preview-empty { display: none !important; }
 
   .app-main { display: block; }
@@ -520,14 +622,19 @@ body {
     padding: 0 !important;
     background: #fff !important;
     background-image: none !important;
+    display: block;
+  }
+  .preview-scroll {
+    overflow: visible !important;
+    padding: 0 !important;
   }
 
   .pages { display: block; gap: 0; }
 
-  .page {
-    margin: 0 !important;
-    box-shadow: none !important;
-    outline: none !important;
+  /* 每个页槽就是一页：尺寸固定为 A5，页与页之间强制分页。
+     打印前脚本会把全部页挂载好（不重新排版，复用预览页界与顺序）。 */
+  .page-slot {
+    display: block;
     width: 148mm;
     height: 210mm;
     page-break-after: always;
@@ -535,9 +642,21 @@ body {
     page-break-inside: avoid;
     break-inside: avoid;
   }
-  .page:last-child {
+  .page-slot:last-child {
     page-break-after: auto;
     break-after: auto;
+  }
+  /* 兜底：确实没有挂载内容的槽（例如阻断态）不要输出空白页 */
+  .page-slot:not([data-mounted]) { display: none !important; }
+  .page-placeholder { display: none !important; }
+
+  .page-slot > .page {
+    position: static;
+    margin: 0 !important;
+    box-shadow: none !important;
+    outline: none !important;
+    width: 148mm;
+    height: 210mm;
   }
 
   /* 阻断状态：不输出讲义页，只输出停用说明。
