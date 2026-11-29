@@ -70,8 +70,20 @@ gunicorn --bind 0.0.0.0:8000 --workers 2 --threads 4 app:app
    记为阻断问题：该行加红色斜纹、问题页顶部显示警示条、问题面板可点击定位，
    打印按钮停用；并给 `<body>` 加 `print-blocked`，此时即使按 Ctrl/Cmd+P 或从菜单打印，
    打印样式也只输出一张“打印已停用”说明页，不会输出坏版面。
-5. **打印一致性**：打印的就是预览里那批 `.page` DOM，打印 CSS 只隐藏编辑区/测量台，
-   不重新排版；每张 `.page` 固定 `148mm × 210mm` 并 `break-after: page`。
+5. **虚拟化挂载（长讲义性能）**：分页结果（页界、每页脚注顺序）一次测好后缓存。
+   预览区为每个页面放一个**与 A5 严格等尺寸的槽位** `.page-slot`，只有
+   **预览视口内可见的页及前后各至多 1 页**才挂载真实 `.page` 内容，其余槽位放
+   等尺寸占位符——整稿滚动范围与“全部挂载”完全一致。滚动 / 跳转只做挂载与卸载，
+   **沿用已排好的页界，不再测量或试排**。
+6. **整稿横向检查**：横向溢出在离屏测量台对**全部视觉行逐行**检测
+   （与挂载了哪些页无关），任何一行宽于 A5 正文区都列入问题面板并停用打印。
+7. **问题跳转**：维护“视觉行 → 页”映射；问题面板列出整稿的全部超限行，
+   点击时若目标页尚未挂载则先按既有页界挂载，再平滑滚动到该行并闪烁标出。
+8. **打印一致性**：`beforeprint` 时按已排页界挂载整份讲义（不重新排版），
+   打印的就是预览里那批 `.page` DOM，打印 CSS 只隐藏编辑区/测量台；
+   每张 `.page` 固定 `148mm × 210mm` 并 `break-after: page`，因此即使
+   滚到后页再打印，也按预览的页界和顺序输出整份讲义。`afterprint`
+   （含在打印对话框点取消）回到原滚动位置，恢复按可见范围挂载。
 
 ---
 
@@ -79,6 +91,7 @@ gunicorn --bind 0.0.0.0:8000 --workers 2 --threads 4 app:app
 
 `tests/verify.cjs` 是端到端核对脚本，会启动真实 Chromium 访问
 <http://127.0.0.1:8000>，并调用 Chromium 的 PDF 导出核对打印结果。
+`tests/verify-virtual.cjs` 是虚拟化挂载 / 远页问题定位 / 从后页打印的专项核对。
 
 ```bash
 # 1) 先启动服务
@@ -90,12 +103,13 @@ npx playwright install chromium
 
 # 3) 运行
 node verify.cjs
+node verify-virtual.cjs
 # 可选环境变量：BASE_URL、SHOT_DIR（默认 /tmp/shots）、PDF_PATH
 ```
 
-### 本次完工前的实测结果（Chromium 159 / Playwright 1.65.1，Linux）
+### 本次完工前的实测结果（Chromium headless-shell 1255 / Playwright 1.65.1，Linux）
 
-全部 **33 项断言通过**，覆盖：
+**`verify.cjs`：全部 38 项断言通过**，覆盖：
 
 - 内置示例：4 页 / 42 个视觉整行（18 pt），无纵向/横向溢出；
 - **每页 DOM 审计**：页底脚注编号序列 == 该页正文引用“去重并按首次出现排序”的序列；
@@ -110,14 +124,34 @@ node verify.cjs
 - **改字号重排**：同一讲义 14 pt=3 页、18 pt=4 页、28 pt=9 页，页数随字号单调变化，
   14/28 pt 均无横向溢出；
 - **打印一致**：`emulateMedia('print')` 下所有 `.page` 无溢出、测量台与顶栏被隐藏；
-  示例导出 PDF 为 4 页、A5 尺寸（约 419.5×595.3 pt），与预览完全一致；
+  示例导出 PDF 为 4 页、A5 尺寸（约 420×595 pt），与预览完全一致；
 - **同页重复编号**：`[^7]…[^7]…[^ 7 ]` 在同一页有 3 个正文标记，页底只有 1 条脚注；
 - **窄屏 390 px**：布局堆叠，document 无横向溢出（A5 在预览区内部滚动）。
 
-截图保存在 `/tmp/shots`（`sample-page1.png`、`cross-boundary-b.png`、
-`invalid-line.png`、`ui-overview.png`、`mobile-390.png` 等），导出的 PDF 在
-`/tmp/handout.pdf`、`/tmp/cross-handout.pdf`、`/tmp/blocked.pdf`。
-`tests/artifacts/` 内存有本次实测的一份副本（截图 + 三个 PDF），可直接打开核对。
+**`verify-virtual.cjs`：全部 42 项断言通过**，覆盖本次新增能力：
+
+- **等尺寸槽位**：14 页长讲义的每个槽位（含未挂载占位）宽高与 A5 尺差 ≤ 1.5 px；
+  全部挂载前后预览区 `scrollHeight` 完全相同——滚动范围由占位符保留；
+- **挂载窗口**：顶部只挂 `[0,1]`、中部可见 2 页时挂载连续 4 页（可见页 ±1）、
+  滚到底部最后一页已挂载，离开窗口的页被卸载，挂载页数始终远小于总页数；
+- **远页纵向超限定位**：把超长脚注行推到第 6 页（远页），回顶部确认该页未挂载，
+  点击问题面板条目后目标页被挂载、滚动进入视口、目标行带斜纹 + 闪烁高亮；
+  打印按钮停用、`body.print-blocked` 生效；
+- **横向超限**：用不可断行的超长 `[^编号]` 标记构造横向超限行，离屏逐行检测
+  报告问题、问题面板有条目、打印停用；同样支持点击定位到未挂载的远页；
+- **从后页打印**：滚到 80% 滚动位置（仅 4/14 页挂载）后打印，`beforeprint`
+  挂载全部 14 页、DOM 中无占位符、槽位 i 内恰为第 i+1 页（页界/顺序不变）；
+  导出 PDF 为 14 页、每页 A5；`afterprint` 后滚动位置还原（误差 ≤ 2 px）、
+  挂载恢复为窗口附近的 4 页；并单独验证 `beforeprint/afterprint` 事件路径
+  与“对话框取消”路径的还原行为；
+- **重排/清空边界**：28 pt 重排为 36 页、再缩到 14 pt 的 7 页时，悬空滚动位置
+  被安全钳制、槽位/占位/挂载计数始终自洽；清空后无残留槽位。
+
+截图保存在 `/tmp/shots` 与 `/tmp/shots-virt`（`far-issue-located.png`、
+`horizontal-issue-located.png`、`mount-boundary.png`、`scrolled-bottom.png` 等），
+导出的 PDF 在 `/tmp/handout.pdf`、`/tmp/cross-handout.pdf`、`/tmp/blocked.pdf`、
+`/tmp/virt-handout.pdf`。`tests/artifacts/` 内存有本次实测的一份副本
+（截图 + PDF，含 `virtual-from-back-print.pdf`），可直接打开核对。
 
 > 开发环境是精简 Linux，缺少 Chromium 运行库且无 root，实测时通过下载 deb 包到
 > `/tmp/sysroot` 并设置
@@ -138,10 +172,11 @@ node verify.cjs
 ├── templates/
 │   └── index.html         # 控制台 + A5 预览 + 离屏测量台 + 页模板
 ├── static/
-│   ├── css/style.css      # A5 几何 / 屏幕布局 / 问题标记 / @page 打印
-│   └── js/paginate.js     # 解析、真实换行测量、贪心分页、渲染、状态
+│   ├── css/style.css      # A5 几何 / 槽位占位 / 屏幕布局 / 问题标记 / @page 打印
+│   └── js/paginate.js     # 解析、真实换行测量、贪心分页、虚拟化挂载、打印生命周期
 └── tests/
-    ├── verify.cjs         # Playwright + pdf-lib 端到端核对
+    ├── verify.cjs         # Playwright + pdf-lib 端到端核对（38 项）
+    ├── verify-virtual.cjs # 虚拟化 / 远页定位 / 从后页打印专项核对（42 项）
     └── package.json
 ```
 
@@ -150,10 +185,13 @@ node verify.cjs
 ## 六、尚未覆盖 / 已知边界（如实说明）
 
 1. **本环境没有 Docker 守护进程**，因此 `docker compose up --build` 没有在本机实际构建/启动；
-   已做的替代验证：Compose YAML 通过解析、`requirements.txt` 在 venv 安装成功、
-   容器所用的 gunicorn 命令实测可启动并返回 200。镜像构建过程本身未实测。
-2. 浏览器实测只使用了 **Chromium**；几何 API 与 CSS（flex、mm 单位、`@page`、
-   `break-*`）均为现代浏览器标准能力，但 Firefox / Safari 未跑自动化。
+   已做的替代验证：Compose YAML 通过解析、`requirements.txt` 在隔离目录安装成功、
+   容器所用的 gunicorn 命令（`gunicorn --bind 0.0.0.0:8000 --workers 2 --threads 4 app:app`）
+   实测可启动并返回 200，两套浏览器核对均对该 gunicorn 实例跑通。镜像构建过程本身未实测。
+2. 浏览器实测只使用了 **Chromium（headless-shell）**；几何 API 与 CSS（flex、mm 单位、
+   `@page`、`break-*`、`display: contents`、`beforeprint/afterprint`）均为现代浏览器标准能力，
+   但 Firefox / Safari 未跑自动化；`afterprint` 在 print 媒体未及时切回 screen 时，
+   代码用 `matchMedia("screen")` 监听兜底恢复挂载。
 3. 打印对话框中需保持缩放为 **100%/实际大小**；若用户手动选“适应页面”，
    驱动/浏览器会整体缩放（这是打印对话框行为，CSS 无法完全强制）。
 4. 源码中的单个换行按“强制换行”处理、空行是空行；没有实现 Markdown 的
@@ -161,3 +199,7 @@ node verify.cjs
 5. 没有实现服务端保存/多讲义管理/导出真正的 PDF 文件（PDF 由浏览器打印生成）；
    草稿仅存浏览器 localStorage。
 6. 脚注文本按纯文本处理（`white-space: pre-line` 保留手敲换行），不解析脚注内的 Markdown。
+7. 虚拟化以“页”为挂载粒度（可见页 ±1），单页 A5 内容本身不再分片；
+   挂载/卸载为纯 DOM 拼装，耗时只与窗口内页数有关，与整稿页数无关，但首次
+   `beforeprint` 挂载整份讲义时仍会一次性创建全部页 DOM（超长讲义的打印准备耗时
+   与页数线性相关）。

@@ -91,6 +91,26 @@
   let lastHorizontalIssues = [];
   let runHandle = 0;
 
+  // ---------------- 虚拟化挂载状态 ----------------
+  // 分页 / 测量只在内容或字号变化时执行一次；滚动与跳转只做挂载 / 卸载，
+  // 不再重新测量或试排。每个 .page-slot 与 A5 等尺寸，未挂载时放占位符，
+  // 因而整稿的滚动范围与“全部挂载”时完全一致。
+
+  /** 每个页面对应一个等尺寸槽位（与 lastResult.pages 等长、同序） */
+  let slotEls = [];
+  /** 当前已挂载真实 .page 的页索引集合 */
+  const mountedPages = new Set();
+  /** 视觉行索引 -> 所在页索引（问题跳转用） */
+  let lineToPage = [];
+  /** 跳转定位期间临时钉住的页（平滑滚动经过窗口外时不许卸载它） */
+  let pinnedPage = null;
+  /** 打印模式：强制全部挂载，暂停按可见范围卸载 */
+  let printMode = false;
+  /** 打印前的预览滚动位置，打印结束 / 取消后还原 */
+  let savedScroll = { top: 0, left: 0 };
+  let scrollRafPending = false;
+  let flashTimer = 0;
+
   // ============================================================
   // 持久化
   // ============================================================
@@ -447,59 +467,188 @@
   }
 
   // ============================================================
-  // 第三步：把分页结果渲染成真实 A5 页
+  // 第三步：等尺寸槽位 + 按可见范围虚拟化挂载
+  //
+  // 分页结果（页界、每页脚注顺序）一次测好后缓存。每个页面对应一个
+  // 与 A5 严格等尺寸的 .page-slot：可见页及前后各 1 页挂载真实 .page，
+  // 其余槽位只放等尺寸占位符。整稿滚动范围与“全部挂载”完全一致，
+  // 滚动 / 跳转只做挂载与卸载，沿用既有页界，不再测量或试排。
   // ============================================================
 
+  const previewPane = document.querySelector(".preview-pane");
+
+  /** 按已排好的页界构建一张真实 A5 页 DOM（纯 DOM 拼装，不做测量） */
+  function buildPageNode(lines, page, pageIndex) {
+    const node = pageTemplate.content.firstElementChild.cloneNode(true);
+    node.dataset.pageIndex = String(pageIndex);
+
+    const body = node.querySelector(".page-body");
+    for (let li = page.start; li < page.end; li++) {
+      body.appendChild(buildLineElement(lines[li], li));
+    }
+
+    renderFootnotes(node.querySelector(".page-footnotes"), page.refOrder);
+    node.querySelector(".page-num").textContent = String(pageIndex + 1);
+
+    if (page.invalidLine != null) {
+      node.classList.add("is-invalid");
+      const warn = document.createElement("div");
+      warn.className = "page-warning";
+      warn.textContent = "⚠ 这一行连同它引用的脚注，即使单独放在空白 A5 页也排不下；打印已停用。";
+      node.insertBefore(warn, body);
+      const bad = body.querySelector('[data-line-index="' + page.invalidLine + '"]');
+      if (bad) bad.classList.add("line-bad");
+    }
+
+    return node;
+  }
+
+  function buildPlaceholder(pageIndex) {
+    const ph = document.createElement("div");
+    ph.className = "page-placeholder";
+    ph.dataset.pageIndex = String(pageIndex);
+    const label = document.createElement("span");
+    label.className = "page-placeholder-label";
+    label.textContent = "第 " + (pageIndex + 1) + " 页 · 滚动到附近时挂载";
+    ph.appendChild(label);
+    return ph;
+  }
+
+  /** 重建全部槽位（不挂载内容），再按当前可见范围挂载 */
   function renderPages(lines, result) {
     pagesEl.replaceChildren();
+    slotEls = [];
+    mountedPages.clear();
+    pinnedPage = null;
+
     const frag = document.createDocumentFragment();
-
     result.pages.forEach((page, pageIndex) => {
-      const node = pageTemplate.content.firstElementChild.cloneNode(true);
-      node.dataset.pageIndex = String(pageIndex);
-
-      const body = node.querySelector(".page-body");
-      for (let li = page.start; li < page.end; li++) {
-        body.appendChild(buildLineElement(lines[li], li));
-      }
-
-      renderFootnotes(node.querySelector(".page-footnotes"), page.refOrder);
-      node.querySelector(".page-num").textContent = String(pageIndex + 1);
-
-      if (page.invalidLine != null) {
-        node.classList.add("is-invalid");
-        const warn = document.createElement("div");
-        warn.className = "page-warning";
-        warn.textContent = "⚠ 这一行连同它引用的脚注，即使单独放在空白 A5 页也排不下；打印已停用。";
-        node.insertBefore(warn, body);
-        const bad = body.querySelector('[data-line-index="' + page.invalidLine + '"]');
-        if (bad) bad.classList.add("line-bad");
-      }
-
-      frag.appendChild(node);
+      const slot = document.createElement("div");
+      slot.className = "page-slot";
+      slot.dataset.pageIndex = String(pageIndex);
+      slot.appendChild(buildPlaceholder(pageIndex));
+      frag.appendChild(slot);
+      slotEls.push(slot);
     });
-
     pagesEl.appendChild(frag);
+
+    updateVirtualization();
+  }
+
+  function mountPage(pageIndex) {
+    if (!slotEls[pageIndex] || mountedPages.has(pageIndex)) return;
+    const slot = slotEls[pageIndex];
+    const placeholder = slot.querySelector(".page-placeholder");
+    if (placeholder) placeholder.remove();
+    slot.appendChild(buildPageNode(lastLines, lastResult.pages[pageIndex], pageIndex));
+    slot.classList.add("is-mounted");
+    mountedPages.add(pageIndex);
+  }
+
+  function unmountPage(pageIndex) {
+    if (printMode || pinnedPage === pageIndex) return;
+    const slot = slotEls[pageIndex];
+    if (!slot || !mountedPages.has(pageIndex)) return;
+    const pageNode = slot.querySelector(".page");
+    if (pageNode) pageNode.remove();
+    slot.appendChild(buildPlaceholder(pageIndex));
+    slot.classList.remove("is-mounted");
+    mountedPages.delete(pageIndex);
+  }
+
+  /** 返回当前与预览视口相交的页索引区间（闭区间） */
+  function getVisiblePageRange() {
+    const paneRect = previewPane.getBoundingClientRect();
+    let first = -1;
+    let last = -1;
+    slotEls.forEach((slot, i) => {
+      const r = slot.getBoundingClientRect();
+      if (r.bottom >= paneRect.top && r.top <= paneRect.bottom) {
+        if (first === -1) first = i;
+        last = i;
+      }
+    });
+    return { first, last };
   }
 
   /**
-   * 渲染后检查每一行是否有横向溢出（正常情况下不会；
-   * 一旦出现说明切分 / 超长 token 有问题或打印会被裁切）。
+   * 按“可见页 + 前后各至多 1 页”调整挂载集合。
+   * 先挂新页、再卸离窗页，避免滚动边缘出现空白闪烁。
    */
-  function detectHorizontalOverflow() {
-    const found = [];
-    const lineEls = pagesEl.querySelectorAll(".body-line");
-    lineEls.forEach((el) => {
-      // +2px 容忍亚像素取整
-      if (el.scrollWidth > el.clientWidth + 2) {
-        found.push({
-          type: "horizontal",
-          lineIndex: Number(el.dataset.lineIndex),
-          scrollWidth: el.scrollWidth,
-          clientWidth: el.clientWidth,
-        });
-      }
+  function updateVirtualization() {
+    if (!lastResult || slotEls.length === 0 || printMode) return;
+
+    let { first, last } = getVisiblePageRange();
+    if (first === -1) {
+      // 重排后内容变短，旧滚动位置可能悬空：钳制到最大滚动量后再算一次
+      previewPane.scrollTop = Math.min(
+        previewPane.scrollTop,
+        Math.max(0, previewPane.scrollHeight - previewPane.clientHeight)
+      );
+      ({ first, last } = getVisiblePageRange());
+      if (first === -1) return;
+    }
+
+    const lo = Math.max(0, first - 1);
+    const hi = Math.min(slotEls.length - 1, last + 1);
+    const wanted = new Set();
+    for (let i = lo; i <= hi; i++) wanted.add(i);
+    if (pinnedPage != null && pinnedPage < slotEls.length) wanted.add(pinnedPage);
+
+    for (const i of wanted) {
+      if (!mountedPages.has(i)) mountPage(i);
+    }
+    for (const i of Array.from(mountedPages)) {
+      if (!wanted.has(i)) unmountPage(i);
+    }
+  }
+
+  function scheduleVirtualization() {
+    if (scrollRafPending) return;
+    scrollRafPending = true;
+    requestAnimationFrame(() => {
+      scrollRafPending = false;
+      updateVirtualization();
     });
+  }
+
+  /** 打印前：按已排页界挂载整份讲义（不重新测量 / 试排） */
+  function mountAllPages() {
+    if (!lastResult) return 0;
+    for (let i = 0; i < slotEls.length; i++) {
+      if (!mountedPages.has(i)) mountPage(i);
+    }
+    return mountedPages.size;
+  }
+
+  /**
+   * 整稿横向溢出检查：不依赖当前挂载了哪些页。
+   * 在与真实 A5 同宽的离屏测量页里逐行渲染 .body-line（white-space:nowrap），
+   * 比较 scrollWidth 与正文区 clientWidth，任何一行超宽都算阻断问题。
+   */
+  function detectHorizontalOverflow(lines) {
+    const found = [];
+    const probe = document.createElement("div");
+    probe.className = "page-body";
+    measurePage.appendChild(probe);
+
+    try {
+      for (let i = 0; i < lines.length; i++) {
+        const lineEl = buildLineElement(lines[i], i);
+        probe.replaceChildren(lineEl);
+        // +2px 容忍亚像素取整
+        if (lineEl.scrollWidth > lineEl.clientWidth + 2) {
+          found.push({
+            type: "horizontal",
+            lineIndex: i,
+            scrollWidth: lineEl.scrollWidth,
+            clientWidth: lineEl.clientWidth,
+          });
+        }
+      }
+    } finally {
+      probe.remove();
+    }
     return found;
   }
 
@@ -625,13 +774,30 @@
   }
 
   function locateLine(lineIndex) {
-    const el = pagesEl.querySelector('[data-line-index="' + lineIndex + '"]');
-    if (!el) return;
-    el.scrollIntoView({ behavior: "smooth", block: "center" });
-    el.animate(
-      [{ boxShadow: "0 0 0 0 rgba(192,57,43,0.7)" }, { boxShadow: "0 0 0 6px rgba(192,57,43,0)" }],
-      { duration: 900, iterations: 2 }
+    const pageIndex = lineToPage[lineIndex];
+    if (pageIndex == null || !slotEls[pageIndex]) return;
+
+    // 目标页可能还没挂载：先按既有页界挂上，再滚动、标出，不触发重新测量
+    if (!mountedPages.has(pageIndex)) {
+      pinnedPage = pageIndex;
+      mountPage(pageIndex);
+    }
+    const lineEl = slotEls[pageIndex].querySelector(
+      '[data-line-index="' + lineIndex + '"]'
     );
+    if (!lineEl) return;
+
+    lineEl.scrollIntoView({ behavior: "smooth", block: "center" });
+    lineEl.classList.remove("line-flash");
+    // 强制重排以重启动画
+    void lineEl.offsetWidth;
+    lineEl.classList.add("line-flash");
+    window.clearTimeout(flashTimer);
+    flashTimer = window.setTimeout(() => {
+      lineEl.classList.remove("line-flash");
+      if (pinnedPage === pageIndex) pinnedPage = null;
+      scheduleVirtualization();
+    }, 1800);
   }
 
   function renderStatus(result, horizontal, missingIds) {
@@ -678,6 +844,10 @@
       lastLines = [];
       lastResult = { pages: [], issues: [], a5Px: a5HeightPx() };
       lastHorizontalIssues = [];
+      lineToPage = [];
+      slotEls = [];
+      mountedPages.clear();
+      pinnedPage = null;
       pagesEl.replaceChildren();
       issuesCard.hidden = true;
       printBtn.disabled = true;
@@ -696,11 +866,17 @@
     const result = paginate(lines);
     lastResult = result;
 
-    // 3) 渲染真实页
+    // 行 -> 页映射：问题面板跳转即使目标页未挂载也能定位
+    lineToPage = new Array(lines.length);
+    result.pages.forEach((page, pageIndex) => {
+      for (let li = page.start; li < page.end; li++) lineToPage[li] = pageIndex;
+    });
+
+    // 3) 渲染等尺寸槽位，并按当前可见范围挂载
     renderPages(lines, result);
 
-    // 4) 横向溢出检查
-    lastHorizontalIssues = detectHorizontalOverflow();
+    // 4) 横向溢出检查（离屏逐行检测，覆盖整稿，与挂载状态无关）
+    lastHorizontalIssues = detectHorizontalOverflow(lines);
 
     const missingIds = ids.filter((id) => (state.notes[id] || "").trim() === "");
     renderIssues(result, lastHorizontalIssues, missingIds);
@@ -728,6 +904,8 @@
       ranAt: new Date().toISOString(),
       lineCount: lastLines.length,
       pageCount: lastResult ? lastResult.pages.length : 0,
+      slotCount: slotEls.length,
+      mountedCount: mountedPages.size,
       a5HeightPx: lastResult ? Math.round(lastResult.a5Px * 100) / 100 : null,
       verticalIssues: lastResult ? lastResult.issues : [],
       horizontalIssues: lastHorizontalIssues,
@@ -789,6 +967,52 @@
     window.print();
   });
 
+  // ---------------- 虚拟化：滚动 / 缩放时按可见范围调整挂载 ----------------
+
+  previewPane.addEventListener("scroll", scheduleVirtualization, { passive: true });
+  window.addEventListener("resize", scheduleVirtualization);
+
+  // ---------------- 打印生命周期 ----------------
+  // beforeprint：挂载整份讲义（沿用已排页界，不重新测量 / 试排）；
+  // afterprint：回到原滚动位置，恢复按可见范围挂载。
+  // Playwright 的 page.pdf() 同样会触发这两个事件。
+
+  function enterPrintMode() {
+    if (printMode) return;
+    printMode = true;
+    savedScroll = { top: previewPane.scrollTop, left: previewPane.scrollLeft };
+    document.body.classList.add("printing");
+    mountAllPages();
+  }
+
+  function leavePrintMode() {
+    if (!printMode) return;
+    printMode = false;
+    document.body.classList.remove("printing");
+    previewPane.scrollTop = savedScroll.top;
+    previewPane.scrollLeft = savedScroll.left;
+    pinnedPage = null;
+    // afterprint 触发时浏览器可能仍处于 print 媒体（槽位 display:contents，
+    // 无法计算可见区间）；等回到 screen 媒体后再按可见范围卸载。
+    const restore = () => updateVirtualization();
+    if (window.matchMedia && window.matchMedia("print").matches) {
+      const mq = window.matchMedia("screen");
+      const onScreen = () => {
+        restore();
+        if (mq.removeEventListener) mq.removeEventListener("change", onScreen);
+      };
+      if (mq.addEventListener) mq.addEventListener("change", onScreen);
+      else if (mq.addListener) mq.addListener(onScreen); // 旧版 Safari
+      // 兜底：媒体查询事件缺失时，下一帧也尝试一次
+      requestAnimationFrame(restore);
+    } else {
+      restore();
+    }
+  }
+
+  window.addEventListener("beforeprint", enterPrintMode);
+  window.addEventListener("afterprint", leavePrintMode);
+
   // 阻断状态下拦截 Ctrl/Cmd+P（浏览器菜单打印由 print-blocked 样式兜底）
   window.addEventListener("keydown", (e) => {
     if ((e.ctrlKey || e.metaKey) && (e.key === "p" || e.key === "P")) {
@@ -841,6 +1065,18 @@
     state,
     getLastResult: () => lastResult,
     getLines: () => lastLines,
+    getLineToPage: () => lineToPage.slice(),
+    getSlots: () => slotEls,
+    getMountedPageIndexes: () => Array.from(mountedPages).sort((a, b) => a - b),
+    isPageMounted: (i) => mountedPages.has(i),
+    mountPage,
+    mountAllPages,
+    unmountPage,
+    updateVirtualization,
+    locateLine,
+    enterPrintMode,
+    leavePrintMode,
+    getPreviewPane: () => previewPane,
   };
 
   runNow();
